@@ -12,10 +12,19 @@ use base64;
 use log::{warn, info, error};
 use std::sync::Arc;
 
-use crate::clob_sdk;
 use alloy::signers::local::LocalSigner;
 use alloy::signers::Signer as _;
 use alloy::primitives::Address as AlloyAddress;
+
+use polymarket_client_sdk::auth::Credentials;
+use polymarket_client_sdk::auth::state::Authenticated;
+use polymarket_client_sdk::clob::types::request::{BalanceAllowanceRequest, UpdateBalanceAllowanceRequest};
+use polymarket_client_sdk::clob::types::{
+    Amount, AssetType, OrderType, Side, SignatureType as PmSignatureType,
+};
+use polymarket_client_sdk::clob::{Client as PmClobClient, Config as PmClobConfig};
+use polymarket_client_sdk::{POLYGON, contract_config as pm_contract_config};
+use uuid::Uuid;
 
 // CTF (Conditional Token Framework) imports for redemption
 // Based on docs: https://docs.polymarket.com/developers/builders/relayer-client#redeem-positions
@@ -47,9 +56,16 @@ sol! {
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// Polygon chain ID from clob_sdk (137).
+type PmAuthedClob = PmClobClient<Authenticated>;
+
+struct PmClobState {
+    client: PmAuthedClob,
+    signer: Arc<LocalSigner>,
+}
+
+/// Polygon chain ID (137), same as [`POLYGON`].
 fn polygon() -> u64 {
-    clob_sdk::polygon()
+    POLYGON
 }
 
 pub struct PolymarketApi {
@@ -65,8 +81,8 @@ pub struct PolymarketApi {
     signature_type: Option<u8>, // 0 = EOA, 1 = Proxy, 2 = GnosisSafe
     // Track if authentication was successful at startup
     authenticated: Arc<tokio::sync::Mutex<bool>>,
-    /// CLOB client handle from clob_sdk (created in authenticate(), used for orders/balance).
-    clob_client_handle: Arc<tokio::sync::Mutex<Option<u64>>>,
+    /// Authenticated Polymarket CLOB client from `polymarket-client-sdk` (orders, balances).
+    pm_clob: Arc<tokio::sync::Mutex<Option<PmClobState>>>,
 }
 
 impl PolymarketApi {
@@ -96,25 +112,11 @@ impl PolymarketApi {
             proxy_wallet_address,
             signature_type,
             authenticated: Arc::new(tokio::sync::Mutex::new(false)),
-            clob_client_handle: Arc::new(tokio::sync::Mutex::new(None)),
+            pm_clob: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
-    /// Ensure CLOB client is created and return handle. Call after authenticate() or when placing orders/checking balance.
-    fn ensure_clob_client(&self) -> Result<u64> {
-        let mut guard = self.clob_client_handle.try_lock()
-            .map_err(|_| anyhow::anyhow!("CLOB client handle lock contested"))?;
-        if let Some(h) = *guard {
-            return Ok(h);
-        }
-        let private_key = self.private_key.as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Private key is required. Please set private_key in config.json"))?;
-        let api_key = self.api_key.as_ref()
-            .ok_or_else(|| anyhow::anyhow!("API key is required for CLOB client"))?;
-        let api_secret = self.api_secret.as_ref()
-            .ok_or_else(|| anyhow::anyhow!("API secret is required for CLOB client"))?;
-        let api_passphrase = self.api_passphrase.as_ref()
-            .ok_or_else(|| anyhow::anyhow!("API passphrase is required for CLOB client"))?;
+    fn pm_signature_type(&self) -> Result<PmSignatureType> {
         let sig_type = match (self.proxy_wallet_address.is_some(), self.signature_type) {
             (true, Some(0)) => anyhow::bail!("proxy_wallet_address is set but signature_type is 0 (EOA). Use 1 (POLY_PROXY) or 2 (GNOSIS_SAFE)."),
             (true, None) => {
@@ -126,27 +128,86 @@ impl PolymarketApi {
             (false, Some(1)) | (false, Some(2)) => anyhow::bail!("signature_type {} requires proxy_wallet_address", self.signature_type.unwrap()),
             (_, Some(n)) => anyhow::bail!("Invalid signature_type: {}. Must be 0, 1, or 2", n),
         };
-        let funder = self.proxy_wallet_address.as_deref();
-        let handle = clob_sdk::client_create(
-            &self.clob_url,
-            private_key,
-            polygon(),
-            funder,
-            sig_type,
-            api_key,
-            api_secret,
-            api_passphrase,
-        )?;
-        *guard = Some(handle);
-        Ok(handle)
+        Ok(match sig_type {
+            0 => PmSignatureType::Eoa,
+            1 => PmSignatureType::Proxy,
+            2 => PmSignatureType::GnosisSafe,
+            _ => anyhow::bail!("Invalid signature_type: {}", sig_type),
+        })
     }
 
-    /// Authenticate with Polymarket CLOB API at startup (creates CLOB client via clob_sdk).
+    /// Ensure authenticated CLOB client exists (polymarket-client-sdk). Call after `authenticate()` or when placing orders / checking balance.
+    async fn ensure_clob_client(&self) -> Result<(PmAuthedClob, Arc<LocalSigner>)> {
+        let mut guard = self.pm_clob.lock().await;
+        if let Some(state) = guard.as_ref() {
+            return Ok((state.client.clone(), state.signer.clone()));
+        }
+        let private_key = self.private_key.as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Private key is required. Please set private_key in config.json"))?;
+        let api_key = self.api_key.as_ref()
+            .ok_or_else(|| anyhow::anyhow!("API key is required for CLOB client"))?;
+        let api_secret = self.api_secret.as_ref()
+            .ok_or_else(|| anyhow::anyhow!("API secret is required for CLOB client"))?;
+        let api_passphrase = self.api_passphrase.as_ref()
+            .ok_or_else(|| anyhow::anyhow!("API passphrase is required for CLOB client"))?;
+
+        let signer = Arc::new(
+            LocalSigner::from_str(private_key.trim())
+                .context("Invalid private_key")?
+                .with_chain_id(Some(POLYGON)),
+        );
+        let credentials = Credentials::new(
+            Uuid::parse_str(api_key.trim()).context("api_key must be a valid UUID")?,
+            api_secret.clone(),
+            api_passphrase.clone(),
+        );
+
+        let base = PmClobClient::new(self.clob_url.trim(), PmClobConfig::default())
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        let pm_sig = self.pm_signature_type()?;
+
+        let client = match (self.proxy_wallet_address.as_ref(), pm_sig) {
+            (Some(proxy), PmSignatureType::Proxy | PmSignatureType::GnosisSafe) => {
+                let funder = AlloyAddress::parse_checksummed(proxy, None)
+                    .with_context(|| format!("Invalid proxy_wallet_address: {}", proxy))?;
+                base
+                    .authentication_builder(signer.as_ref())
+                    .credentials(credentials)
+                    .funder(funder)
+                    .signature_type(pm_sig)
+                    .authenticate()
+                    .await
+            }
+            (None, PmSignatureType::Eoa) => {
+                base
+                    .authentication_builder(signer.as_ref())
+                    .credentials(credentials)
+                    .signature_type(PmSignatureType::Eoa)
+                    .authenticate()
+                    .await
+            }
+            (None, PmSignatureType::Proxy | PmSignatureType::GnosisSafe) => {
+                anyhow::bail!("signature_type requires proxy_wallet_address (funder) for proxy/safe mode");
+            }
+            (Some(_), PmSignatureType::Eoa) => {
+                anyhow::bail!("proxy_wallet_address is set but signature_type is EOA; use 1 or 2");
+            }
+        }
+        .map_err(|e| anyhow::anyhow!("{}", e))?;
+
+        *guard = Some(PmClobState {
+            client: client.clone(),
+            signer: signer.clone(),
+        });
+        Ok((client, signer))
+    }
+
+    /// Authenticate with Polymarket CLOB API at startup (creates CLOB client via polymarket-client-sdk).
     /// Equivalent to JavaScript: new ClobClient(HOST, CHAIN_ID, signer, apiCreds, signatureType, funderAddress)
     pub async fn authenticate(&self) -> Result<()> {
-        let _ = self.ensure_clob_client()?;
+        let _ = self.ensure_clob_client().await?;
         *self.authenticated.lock().await = true;
-        eprintln!("✅ Successfully authenticated with Polymarket CLOB API (clob_sdk)");
+        eprintln!("✅ Successfully authenticated with Polymarket CLOB API (polymarket-client-sdk)");
         eprintln!("   ✓ Private key: Valid");
         eprintln!("   ✓ API credentials: Valid");
         if let Some(proxy_addr) = &self.proxy_wallet_address {
@@ -456,15 +517,42 @@ impl PolymarketApi {
         }
     }
 
-    /// Place an order using clob_sdk (post_limit_order).
+    /// Place a limit order via polymarket-client-sdk (build → sign → post).
     /// Equivalent to JavaScript: client.createAndPostOrder(userOrder)
     pub async fn place_order(&self, order: &OrderRequest) -> Result<OrderResponse> {
         if order.side != "BUY" && order.side != "SELL" {
             anyhow::bail!("Invalid order side: {}. Must be 'BUY' or 'SELL'", order.side);
         }
-        let handle = self.ensure_clob_client()?;
+        let (clob, signer) = self.ensure_clob_client().await?;
         eprintln!("📤 Creating and posting order: {} {} {} @ {}", order.side, order.size, order.token_id, order.price);
-        let order_id = clob_sdk::post_limit_order(handle, &order.token_id, &order.side, &order.price, &order.size)?;
+        let side = match order.side.as_str() {
+            "BUY" => Side::Buy,
+            "SELL" => Side::Sell,
+            _ => unreachable!(),
+        };
+        let price = rust_decimal::Decimal::from_str(order.price.trim()).context("parse limit price")?;
+        let size = rust_decimal::Decimal::from_str(order.size.trim()).context("parse limit size")?;
+        let signable = clob
+            .limit_order()
+            .token_id(order.token_id.as_str())
+            .side(side)
+            .price(price)
+            .size(size)
+            .build()
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        let signed = clob
+            .sign(signer.as_ref(), signable)
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        let mut posted = clob
+            .post_order(signed)
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        let first = posted
+            .pop()
+            .ok_or_else(|| anyhow::anyhow!("empty response from post_order"))?;
+        let order_id = first.order_id;
         eprintln!("✅ Order placed successfully! Order ID: {}", order_id);
         Ok(OrderResponse {
             order_id: Some(order_id.clone()),
@@ -473,12 +561,12 @@ impl PolymarketApi {
         })
     }
 
-    /// Place multiple limit orders (one post_limit_order per order via clob_sdk).
+    /// Place multiple limit orders (one post per order via polymarket-client-sdk).
     pub async fn place_limit_orders(&self, orders: &[OrderRequest]) -> Result<Vec<OrderResponse>> {
         if orders.is_empty() {
             return Ok(Vec::new());
         }
-        let handle = self.ensure_clob_client()?;
+        let (clob, signer) = self.ensure_clob_client().await?;
         eprintln!("📤 Posting {} limit orders...", orders.len());
         let mut out = Vec::with_capacity(orders.len());
         for (i, order) in orders.iter().enumerate() {
@@ -490,12 +578,72 @@ impl PolymarketApi {
                 });
                 continue;
             }
-            match clob_sdk::post_limit_order(handle, &order.token_id, &order.side, &order.price, &order.size) {
-                Ok(order_id) => out.push(OrderResponse {
-                    order_id: Some(order_id.clone()),
-                    status: "LIVE".to_string(),
-                    message: Some(format!("Order ID: {}", order_id)),
-                }),
+            let side = match order.side.as_str() {
+                "BUY" => Side::Buy,
+                "SELL" => Side::Sell,
+                _ => {
+                    out.push(OrderResponse {
+                        order_id: None,
+                        status: "REJECTED".to_string(),
+                        message: Some(format!("Invalid order side: {}", order.side)),
+                    });
+                    continue;
+                }
+            };
+            let price = match rust_decimal::Decimal::from_str(order.price.trim()) {
+                Ok(p) => p,
+                Err(e) => {
+                    out.push(OrderResponse {
+                        order_id: None,
+                        status: "REJECTED".to_string(),
+                        message: Some(format!("Invalid price: {}", e)),
+                    });
+                    continue;
+                }
+            };
+            let size = match rust_decimal::Decimal::from_str(order.size.trim()) {
+                Ok(s) => s,
+                Err(e) => {
+                    out.push(OrderResponse {
+                        order_id: None,
+                        status: "REJECTED".to_string(),
+                        message: Some(format!("Invalid size: {}", e)),
+                    });
+                    continue;
+                }
+            };
+            let one: Result<String, anyhow::Error> = async {
+                let signable = clob
+                    .limit_order()
+                    .token_id(order.token_id.as_str())
+                    .side(side)
+                    .price(price)
+                    .size(size)
+                    .build()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{}", e))?;
+                let signed = clob
+                    .sign(signer.as_ref(), signable)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{}", e))?;
+                let mut posted = clob
+                    .post_order(signed)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{}", e))?;
+                let first = posted
+                    .pop()
+                    .ok_or_else(|| anyhow::anyhow!("empty post_order response"))?;
+                Ok(first.order_id)
+            }
+            .await;
+            match one {
+                Ok(order_id) => {
+                    out.push(OrderResponse {
+                        order_id: Some(order_id.clone()),
+                        status: "LIVE".to_string(),
+                        message: Some(format!("Order ID: {}", order_id)),
+                    });
+                }
                 Err(e) => {
                     let token_id = &order.token_id;
                     eprintln!("   Order {} (token {}...) rejected: {}", i + 1, &token_id[..token_id.len().min(16)], e);
@@ -510,7 +658,7 @@ impl PolymarketApi {
         Ok(out)
     }
 
-    /// Cancel a specific order by order id (CLOB). Uses REST DELETE with HMAC auth (clob_sdk has no cancel).
+    /// Cancel a specific order by order id (CLOB). Uses REST DELETE with HMAC auth.
     pub async fn cancel_order(&self, order_id: &str) -> Result<()> {
         let path = "/order";
         let url = format!("{}{}", self.clob_url, path);
@@ -800,29 +948,65 @@ impl PolymarketApi {
         Ok(tokens_with_balance)
     }
 
-    /// Check USDC balance and allowance for buying tokens (via clob_sdk).
+    /// Check USDC balance and allowance for buying tokens (CLOB balance API).
     /// Returns (usdc_balance, usdc_allowance) as Decimal values.
     pub async fn check_usdc_balance_allowance(&self) -> Result<(rust_decimal::Decimal, rust_decimal::Decimal)> {
-        let handle = self.ensure_clob_client()?;
-        let (balance_str, allowance_str) = clob_sdk::balance_allowance(handle, "", "Collateral")?;
-        let balance = rust_decimal::Decimal::from_str(balance_str.trim()).unwrap_or(rust_decimal::Decimal::ZERO);
-        let allowance = rust_decimal::Decimal::from_str(allowance_str.trim()).unwrap_or(rust_decimal::Decimal::ZERO);
+        let (clob, _) = self.ensure_clob_client().await?;
+        let sig = self.pm_signature_type()?;
+        let req = BalanceAllowanceRequest::builder()
+            .asset_type(AssetType::Collateral)
+            .signature_type(sig)
+            .build();
+        let resp = clob
+            .balance_allowance(&req)
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        let balance = resp.balance;
+        let allowance = resp
+            .allowances
+            .values()
+            .copied()
+            .max()
+            .unwrap_or(rust_decimal::Decimal::ZERO);
         Ok((balance, allowance))
     }
 
-    /// Check token balance only (for redemption/portfolio scanning) via clob_sdk.
+    /// Check token balance only (for redemption/portfolio scanning) via CLOB balance API.
     pub async fn check_balance_only(&self, token_id: &str) -> Result<rust_decimal::Decimal> {
-        let handle = self.ensure_clob_client()?;
-        let (balance_str, _) = clob_sdk::balance_allowance(handle, token_id, "Conditional")?;
-        rust_decimal::Decimal::from_str(balance_str.trim()).context("Failed to parse balance")
+        let (clob, _) = self.ensure_clob_client().await?;
+        let sig = self.pm_signature_type()?;
+        let req = BalanceAllowanceRequest::builder()
+            .asset_type(AssetType::Conditional)
+            .token_id(token_id.to_string())
+            .signature_type(sig)
+            .build();
+        let resp = clob
+            .balance_allowance(&req)
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        Ok(resp.balance)
     }
 
-    /// Check token balance and allowance before selling (via clob_sdk).
+    /// Check token balance and allowance before selling (CLOB balance API).
     pub async fn check_balance_allowance(&self, token_id: &str) -> Result<(rust_decimal::Decimal, rust_decimal::Decimal)> {
-        let handle = self.ensure_clob_client()?;
-        let (balance_str, allowance_str) = clob_sdk::balance_allowance(handle, token_id, "Conditional")?;
-        let balance = rust_decimal::Decimal::from_str(balance_str.trim()).context("Parse balance")?;
-        let allowance = rust_decimal::Decimal::from_str(allowance_str.trim()).unwrap_or(rust_decimal::Decimal::ZERO);
+        let (clob, _) = self.ensure_clob_client().await?;
+        let sig = self.pm_signature_type()?;
+        let req = BalanceAllowanceRequest::builder()
+            .asset_type(AssetType::Conditional)
+            .token_id(token_id.to_string())
+            .signature_type(sig)
+            .build();
+        let resp = clob
+            .balance_allowance(&req)
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        let balance = resp.balance;
+        let allowance = resp
+            .allowances
+            .values()
+            .copied()
+            .max()
+            .unwrap_or(rust_decimal::Decimal::ZERO);
         let is_approved_for_all = match self.check_is_approved_for_all().await {
             Ok(true) => true,
             Ok(false) => {
@@ -838,32 +1022,38 @@ impl PolymarketApi {
         Ok((balance, allowance))
     }
 
-    /// Refresh cached allowance for outcome token before selling (via clob_sdk).
+    /// Refresh cached allowance for outcome token before selling (CLOB update-balance API).
     pub async fn update_balance_allowance_for_sell(&self, token_id: &str) -> Result<()> {
-        let handle = self.ensure_clob_client()?;
-        clob_sdk::update_balance_allowance(handle, token_id, "Conditional")
+        let (clob, _) = self.ensure_clob_client().await?;
+        let sig = self.pm_signature_type()?;
+        let req = UpdateBalanceAllowanceRequest::builder()
+            .asset_type(AssetType::Conditional)
+            .token_id(token_id.to_string())
+            .signature_type(sig)
+            .build();
+        clob
+            .update_balance_allowance(&req)
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e))
     }
 
-    /// Get the CLOB contract address for Polygon (from clob_sdk contract_config).
+    /// Get the CLOB contract address for Polygon (from polymarket-client-sdk contract config).
     fn get_clob_contract_address(&self) -> Result<String> {
-        let config = clob_sdk::contract_config(polygon(), false)
-            .context("Failed to get contract config")?
+        let config = pm_contract_config(polygon(), false)
             .ok_or_else(|| anyhow::anyhow!("Contract config not available for chain"))?;
         Ok(format!("{:#x}", config.exchange))
     }
 
-    /// Get the CTF contract address for Polygon (from clob_sdk contract_config).
+    /// Get the CTF contract address for Polygon (from polymarket-client-sdk contract config).
     fn get_ctf_contract_address(&self) -> Result<String> {
-        let config = clob_sdk::contract_config(polygon(), false)
-            .context("Failed to get contract config")?
+        let config = pm_contract_config(polygon(), false)
             .ok_or_else(|| anyhow::anyhow!("Contract config not available for chain"))?;
         Ok(format!("{:#x}", config.conditional_tokens))
     }
 
     /// Check if setApprovalForAll was already set for the Exchange contract
     pub async fn check_is_approved_for_all(&self) -> Result<bool> {
-        let config = clob_sdk::contract_config(polygon(), false)
-            .context("Failed to load contract config")?
+        let config = pm_contract_config(polygon(), false)
             .ok_or_else(|| anyhow::anyhow!("Contract config not available"))?;
         let ctf_contract_address = config.conditional_tokens;
         let exchange_address = config.exchange;
@@ -902,11 +1092,9 @@ impl PolymarketApi {
         const USDC_ADDRESS_STR: &str = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174";
         let usdc_address = AlloyAddress::from_str(USDC_ADDRESS_STR)
             .context("Invalid USDC address")?;
-        let config = clob_sdk::contract_config(polygon(), false)
-            .context("Failed to load contract config")?
+        let config = pm_contract_config(polygon(), false)
             .ok_or_else(|| anyhow::anyhow!("Contract config not available"))?;
-        let neg_risk_config = clob_sdk::contract_config(polygon(), true)
-            .context("Failed to load neg risk config")?
+        let neg_risk_config = pm_contract_config(polygon(), true)
             .ok_or_else(|| anyhow::anyhow!("Neg risk contract config not available"))?;
         let account_to_check = if let Some(proxy_addr) = &self.proxy_wallet_address {
             AlloyAddress::parse_checksummed(proxy_addr, None)
@@ -965,8 +1153,7 @@ impl PolymarketApi {
     /// - If using proxy_wallet_address: Uses relayer (gasless, no MATIC needed)
     /// - If NOT using proxy_wallet_address: The wallet derived from private_key needs MATIC
     pub async fn set_approval_for_all_clob(&self) -> Result<()> {
-        let config = clob_sdk::contract_config(polygon(), false)
-            .context("Failed to load contract config")?
+        let config = pm_contract_config(polygon(), false)
             .ok_or_else(|| anyhow::anyhow!("Contract config not available"))?;
         let ctf_contract_address = config.conditional_tokens;
         let exchange_address = config.exchange;
@@ -1391,10 +1578,45 @@ impl PolymarketApi {
         } else if amount <= 0.0 {
             anyhow::bail!("Invalid shares amount: {}. Must be > 0.", amount);
         }
-        let handle = self.ensure_clob_client()?;
+        let (clob, signer) = self.ensure_clob_client().await?;
+        let side_sdk = if is_buy { Side::Buy } else { Side::Sell };
+        let amt_dec = rust_decimal::Decimal::from_str(&amount_str).context("parse market order amount")?;
+        let amount_sdk = if is_buy {
+            Amount::usdc(amt_dec).map_err(|e| anyhow::anyhow!("{}", e))?
+        } else {
+            Amount::shares(amt_dec).map_err(|e| anyhow::anyhow!("{}", e))?
+        };
+        let ot_sdk = match ot {
+            "FOK" => OrderType::FOK,
+            "FAK" => OrderType::FAK,
+            _ => unreachable!(),
+        };
         let max_retries = if is_buy { 1 } else { 3 };
         for attempt in 1..=max_retries {
-            match clob_sdk::post_market_order(handle, token_id, side, &amount_str, is_buy, ot) {
+            let post_one = async {
+                let signable = clob
+                    .market_order()
+                    .token_id(token_id)
+                    .side(side_sdk)
+                    .amount(amount_sdk)
+                    .order_type(ot_sdk)
+                    .build()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{}", e))?;
+                let signed = clob
+                    .sign(signer.as_ref(), signable)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{}", e))?;
+                let mut posted = clob
+                    .post_order(signed)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{}", e))?;
+                let first = posted
+                    .pop()
+                    .ok_or_else(|| anyhow::anyhow!("empty post_order response for market order"))?;
+                Ok::<String, anyhow::Error>(first.order_id)
+            };
+            match post_one.await {
                 Ok(order_id) => {
                     eprintln!("   ✅ Posted | Order {}", order_id);
                     return Ok(OrderResponse {
@@ -1422,7 +1644,7 @@ impl PolymarketApi {
         unreachable!()
     }
 
-    /// Place multiple market orders (one post_market_order per order via clob_sdk).
+    /// Place multiple market orders (one build/sign/post per order via polymarket-client-sdk).
     pub async fn place_market_orders(
         &self,
         orders: &[(&str, f64, &str, Option<&str>)], // (token_id, amount, side, order_type)
@@ -1430,11 +1652,11 @@ impl PolymarketApi {
         if orders.is_empty() {
             return Ok(Vec::new());
         }
-        let handle = self.ensure_clob_client()?;
+        let (clob, signer) = self.ensure_clob_client().await?;
         let mut out = Vec::with_capacity(orders.len());
-        for (i, (token_id, amount, side, order_type)) in orders.iter().enumerate() {
+        for (i, &(token_id, amount, side, order_type)) in orders.iter().enumerate() {
             let ot = order_type.unwrap_or("FOK");
-            if *side != "BUY" && *side != "SELL" {
+            if side != "BUY" && side != "SELL" {
                 out.push(OrderResponse {
                     order_id: None,
                     status: "REJECTED".to_string(),
@@ -1443,8 +1665,71 @@ impl PolymarketApi {
                 continue;
             }
             let amount_str = format!("{:.2}", amount);
-            let is_buy = *side == "BUY";
-            match clob_sdk::post_market_order(handle, token_id, side, &amount_str, is_buy, ot) {
+            let is_buy = side == "BUY";
+            let side_sdk = if is_buy { Side::Buy } else { Side::Sell };
+            let amt_dec = match rust_decimal::Decimal::from_str(&amount_str) {
+                Ok(d) => d,
+                Err(e) => {
+                    out.push(OrderResponse {
+                        order_id: None,
+                        status: "REJECTED".to_string(),
+                        message: Some(format!("Invalid amount: {}", e)),
+                    });
+                    continue;
+                }
+            };
+            let amount_sdk = match if is_buy {
+                Amount::usdc(amt_dec)
+            } else {
+                Amount::shares(amt_dec)
+            } {
+                Ok(a) => a,
+                Err(e) => {
+                    out.push(OrderResponse {
+                        order_id: None,
+                        status: "REJECTED".to_string(),
+                        message: Some(format!("{}", e)),
+                    });
+                    continue;
+                }
+            };
+            let ot_sdk = match ot {
+                "FOK" => OrderType::FOK,
+                "FAK" => OrderType::FAK,
+                _ => {
+                    out.push(OrderResponse {
+                        order_id: None,
+                        status: "REJECTED".to_string(),
+                        message: Some(format!("Invalid order_type: {}", ot)),
+                    });
+                    continue;
+                }
+            };
+            let one = async {
+                let signable = clob
+                    .market_order()
+                    .token_id(token_id)
+                    .side(side_sdk)
+                    .amount(amount_sdk)
+                    .order_type(ot_sdk)
+                    .build()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{}", e))?;
+                let signed = clob
+                    .sign(signer.as_ref(), signable)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{}", e))?;
+                let mut posted = clob
+                    .post_order(signed)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{}", e))?;
+                let first = posted
+                    .pop()
+                    .ok_or_else(|| anyhow::anyhow!("empty post_order response"))?;
+                Ok::<String, anyhow::Error>(first.order_id)
+            }
+            .await;
+            match one {
                 Ok(order_id) => out.push(OrderResponse {
                     order_id: Some(order_id.clone()),
                     status: "LIVE".to_string(),
